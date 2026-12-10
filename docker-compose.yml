@@ -1,0 +1,8 @@
+# docker compose up --build -d   ->  http://localhost:8000/health
+services:
+  nightwatch:
+    build: ./backend
+    env_file: ./backend/.env
+    ports:
+      - "8000:8000"
+    restart: unless-stopped

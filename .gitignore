@@ -1,0 +1,25 @@
+# secrets
+.env
+*.env.local
+*service-account*.json
+firebase-adminsdk*.json
+
+# python
+.venv/
+venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+*.db
+
+# node
+node_modules/
+dist/
+build/
+
+# os / editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+server.log
