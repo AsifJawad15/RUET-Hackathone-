@@ -6,8 +6,8 @@ The problem PDFs are NOT in this repo. Ask a teammate for `Night_Watch_Problem_S
 ## Task in one paragraph
 An HTTP API with `GET /health` → `{"status":"ok"}` and `POST /decide` (one banking event in, one JSON decision out). An automated grader streams many "nights" (one `session_id` each, several concurrently) with out-of-order, duplicated, lost and late events. Each response is graded field by field: status, decision, reason_codes, matched_rules, actions, balance_after, and every value in facts. Fraud rules arrive as **plain English** and are compiled with an LLM (Gemini) into a JSON condition language over a fixed keyword table. Each request has an 8 s timeout. After 10 PM the service must stay up and unchanged for 48 h.
 
-## Status (as of ~6:40 PM)
-DONE and tested (`cd backend; .venv\Scripts\python -m pytest -q` → 13 passed):
+## Status (as of ~7:25 PM)
+DONE and tested (`cd backend; .venv\Scripts\python -m pytest -q` → 17 passed):
 - `app/main.py`: FastAPI. Parses the raw body itself (no FastAPI 422s).
 - `app/nightwatch/validate.py`: all 400 codes (MALFORMED_JSON, MISSING_FIELD, INVALID_FIELD, UNKNOWN_TYPE, UNKNOWN_SESSION, UNKNOWN_ACCOUNT).
 - `app/nightwatch/session.py`: per-night state plus the Sequencer:
@@ -25,6 +25,14 @@ DONE and tested (`cd backend; .venv\Scripts\python -m pytest -q` → 13 passed):
 - Verified live: `scripts/replay_night.py` on Night 0, 5 copies at once against local uvicorn with real Gemini → 0 mismatches, compile ≈2 s.
 
 ## Decisions and assumptions (don't silently change them)
+- **SESSION_START / RULES_UPDATE are ACKed immediately; rules compile in the background** (the expected answer is always the ACK, §1.8). A money-out event waits for a still-running compile until 7.2 s after *its own* arrival (`RULE_WAIT_S`). If the newest ruleset is still compiling at that point, or failed, the newest *older* compiled ruleset is used (`pipeline.resolve_rules`, `Session.rules_queue`). The service never returns 422.
+- **LLM output is checked deterministically** (`app/nightwatch/checks.py`):
+  - decision, reason, freeze and stop are read from the fixed outcome words and override Gemini;
+  - every number said must be used, and every number used must be said;
+  - every "quoted" value must appear verbatim;
+  - the `repair()` window fix.
+  Failed checks trigger one retry with a correction note.
+- **Gemini calls are hedged:** after 2.5 s without an answer, or on 429/503, the next (model, key) starts in parallel, at most 3 in flight; the first good answer wins. Gemini was badly degraded at ~7:20 PM (6–27 s latencies, many 503s). More keys help.
 - **Single process, in-memory state, `--workers 1`.** No DB, no replicas, no serverless (Vercel won't work: state would split across instances). No rate limiting (the grader bursts).
 - **The spec is silent on combining several matched rules.** We use: decision = strictest (DECLINE > HOLD > APPROVE); reason_codes = matched rules' reasons in evaluation order, de-duplicated, NONE dropped when other codes are present; freeze only if final = DECLINE and a matched DECLINE rule has freeze.
 - Money-in and steps 2/3 (frozen / insufficient funds) return `facts: {}`. Non-money events return the plain ACK.

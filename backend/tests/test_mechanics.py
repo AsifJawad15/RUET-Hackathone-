@@ -223,7 +223,7 @@ async def test_validation_codes(client, post):
     assert s == 200 and b["decision"] == "APPROVE"
 
 
-async def test_compile_failure_422_keeps_previous_rules(post, monkeypatch):
+async def test_failed_compile_acks_and_keeps_previous_rules(post, monkeypatch):
     rules = [rule("R-H", 1, "t-keep", BIG, "HOLD", "MULE_ACTIVITY", False)]
     await post(start(rules=rules, cap=10))
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
@@ -231,7 +231,26 @@ async def test_compile_failure_422_keeps_previous_rules(post, monkeypatch):
     upd = {"version": "R-X", "default": {"decision": "DECLINE", "reason": "NONE"},
            "rules": [{"id": "R-NEW", "priority": 1, "enabled": True, "text": "uncompilable text never seen"}]}
     e = ev(2, "RULES_UPDATE", 1, rules=upd)
-    assert await post(e) == (422, {"error": "COMPILATION_FAILED"})
-    assert await post(e) == (422, {"error": "COMPILATION_FAILED"})  # duplicate -> same 422
+    ack = (200, {"decision": "ACK", "reason_codes": ["NONE"], "matched_rules": [], "actions": []})
+    assert await post(e) == ack  # the expected answer is always the ACK; compile runs in the background
+    assert await post(e) == ack  # duplicate -> same answer
     s, b = await post(transfer(3, 2, 20000))
     assert b["decision"] == "HOLD" and b["matched_rules"] == ["R-H"]
+
+
+async def test_slow_compile_does_not_block_ack(post, monkeypatch):
+    """SESSION_START is ACKed at once; the first money event waits for the background compile."""
+    import time as _t
+    slow_text = "slow rule text"
+
+    async def slow_compile(ruleset, budget=None):
+        await asyncio.sleep(0.6)
+        return [{"id": "R-S", "priority": 1, "enabled": True,
+                 **compiler.check_rule({"when": BIG, "then": {"decision": "HOLD", "reason": "MULE_ACTIVITY"},
+                                        "stop": False})}]
+    monkeypatch.setattr(compiler, "compile_ruleset", slow_compile)
+    t0 = _t.monotonic()
+    s, b = await post(start(rules=[{"id": "R-S", "priority": 1, "enabled": True, "text": slow_text}], cap=10))
+    assert b["decision"] == "ACK" and _t.monotonic() - t0 < 0.3
+    s, b = await post(transfer(2, 1, 20000))
+    assert b["decision"] == "HOLD" and b["matched_rules"] == ["R-S"]

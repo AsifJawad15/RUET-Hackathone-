@@ -1,6 +1,9 @@
 """Decision pipeline (Problem Statement §10) for one event, run in seq order by the Sequencer."""
+import asyncio
 import json
 import logging
+import os
+import time
 from datetime import datetime
 
 from app.nightwatch.engine import run_rules
@@ -11,7 +14,8 @@ from app.nightwatch.session import Pending, Result, Session
 log = logging.getLogger("nightwatch")
 
 ACK = {"decision": "ACK", "reason_codes": ["NONE"], "matched_rules": [], "actions": []}
-COMPILATION_FAILED: Result = (422, {"error": "COMPILATION_FAILED"})
+# A money event waits for a still-running rules compile at most this long after it arrived (grader: 8 s)
+RULE_WAIT_S = float(os.getenv("RULE_WAIT_S", "7.2"))
 
 
 def _ack() -> Result:
@@ -32,13 +36,42 @@ def _explain(decision: str, reasons: list[str], matched: list[str], facts: dict,
     return text + "."
 
 
-async def _compiled(p: Pending):
-    """Await the speculative compile. Returns compiled rules or None on failure."""
+async def resolve_rules(s: Session, arrived: float) -> None:
+    """Make the newest successfully compiled ruleset live, waiting up to this event's deadline.
+
+    SESSION_START / RULES_UPDATE are ACKed immediately (the expected answer is always the ACK) and compile
+    in the background. s.rules_queue holds the not-yet-live rulesets in seq order. Use the newest one that
+    compiled; if the newest failed, the previous one stays in force (spec §1.8)."""
+    if not s.rules_queue:
+        return
+    deadline = arrived + RULE_WAIT_S
+    newest_task, _ = s.rules_queue[-1]
     try:
-        return await p.compile_task
-    except Exception as e:  # noqa: BLE001
-        log.warning("compile failed: %s", e)
-        return None
+        await asyncio.wait_for(asyncio.shield(newest_task), max(0.05, deadline - time.monotonic()))
+    except asyncio.TimeoutError:
+        log.warning("sid=%s newest rules still compiling at deadline", s.sid)
+    except Exception:  # noqa: BLE001  (inspected below)
+        pass
+    # pick the newest finished-successfully entry; drop everything older than it
+    for i in range(len(s.rules_queue) - 1, -1, -1):
+        task, default = s.rules_queue[i]
+        if not task.done():
+            if i == len(s.rules_queue) - 1:
+                continue  # newest still running: maybe an older one is ready
+            try:  # an older one we may fall back to: give it whatever time is left
+                await asyncio.wait_for(asyncio.shield(task), max(0.05, deadline - time.monotonic()))
+            except Exception:  # noqa: BLE001
+                continue
+        if task.cancelled() or task.exception() is not None:
+            if task.done() and not task.cancelled():
+                log.error("sid=%s compile failed: %s", s.sid, task.exception())
+            continue
+        s.rules, s.default = task.result(), default
+        newer_running = [e for e in s.rules_queue[i + 1:] if not e[0].done()]
+        s.rules_queue = newer_running  # keep only newer ones that may still finish
+        return
+    # nothing usable finished: drop failed entries, keep running ones
+    s.rules_queue = [e for e in s.rules_queue if not e[0].done()]
 
 
 async def process(s: Session, p: Pending) -> Result:
@@ -48,20 +81,11 @@ async def process(s: Session, p: Pending) -> Result:
     seq = ev["seq"]
 
     try:
-        if t == "SESSION_START":
-            compiled = await _compiled(p)
-            if compiled is None:
-                s.rules = []  # night exists with config and accounts but no rules: default only
-                return COMPILATION_FAILED
-            s.rules = compiled
-            return _ack()
-
-        if t == "RULES_UPDATE":
-            compiled = await _compiled(p)
-            if compiled is None:
-                return COMPILATION_FAILED  # previous ruleset stays in force
-            s.rules = compiled
-            s.default = dict(ev["rules"]["default"])
+        if t in ("SESSION_START", "RULES_UPDATE"):
+            rs = ev["config"]["rules"] if t == "SESSION_START" else ev["rules"]
+            default = dict(rs.get("default") or {"decision": "APPROVE", "reason": "NONE"})
+            if p.compile_task is not None:
+                s.rules_queue.append((p.compile_task, default))
             return _ack()
 
         if t == "ANALYST_VERDICT":
@@ -77,7 +101,7 @@ async def process(s: Session, p: Pending) -> Result:
                          "explanation": f"APPROVE: incoming {t} of {ev['amount']} credited."}
 
         if t in OUT_TYPES:
-            return _money_out(s, ev, ts)
+            return await _money_out(s, ev, ts, p.arrived)
 
         return _ack()  # LOGIN, SIM_SWAP, DEVICE_CHANGE, PASSWORD_RESET, BENEFICIARY_ADD, SESSION_END
     finally:
@@ -86,7 +110,7 @@ async def process(s: Session, p: Pending) -> Result:
         s.by_seq[seq] = ev
 
 
-def _money_out(s: Session, ev: dict, ts: float) -> Result:
+async def _money_out(s: Session, ev: dict, ts: float, arrived: float) -> Result:
     acct, amount, seq = ev["account_id"], ev["amount"], ev["seq"]
     available = s.accounts[acct]
 
@@ -104,7 +128,9 @@ def _money_out(s: Session, ev: dict, ts: float) -> Result:
     if available < amount:
         return reply("DECLINE", ["INSUFFICIENT_FUNDS"], note=f"available {available} < amount {amount}")
 
-    # step 4: rule engine
+    # step 4: rule engine (with the latest ruleset whose compile has finished)
+    await resolve_rules(s, arrived)
+    available = s.accounts[acct]
     ctx = FactContext(ev, ts, s.history, available, s.fraud_payees)
     out = run_rules(s.rules, s.default, ctx)
     decision, reasons, matched, facts = out["decision"], out["reasons"], out["matched"], out["facts"]

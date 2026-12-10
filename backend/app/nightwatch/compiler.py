@@ -17,6 +17,7 @@ from typing import Any
 
 import httpx
 
+from app.nightwatch.checks import apply_outcome, number_problems, quote_problems
 from app.nightwatch.keywords import BUILTINS, DECISIONS, EVENT_FIELDS, FEATURES, FRAUD_REASONS, OPERATORS
 
 log = logging.getLogger("nightwatch.compiler")
@@ -196,6 +197,8 @@ def _keys() -> list[str]:
 
 
 _calls = 0
+HEDGE_S = float(os.getenv("COMPILE_HEDGE_S", "2.5"))   # start a backup request after this long
+MAX_PARALLEL = 3                                      # at most this many requests in flight per group
 
 
 def _thinking() -> dict | None:
@@ -228,39 +231,59 @@ async def _call_gemini(texts: dict[str, str], deadline: float, notes: dict[str, 
             "generationConfig": gen}
 
     order = [pairs[(i * len(keys) + (start + j) % len(keys))] for i in range(len(models)) for j in range(len(keys))]
-    attempt, last = 0, ""
-    while True:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0.3:
-            raise CompileError(f"compile budget exhausted ({last})")
-        model, key = order[attempt % len(order)]
-        attempt += 1
-        if attempt > len(order) and attempt % len(order) == 1:
-            await asyncio.sleep(min(0.5, max(0.0, remaining - 0.5)))  # every pair failed once: brief pause
-        try:
-            r = await _http().post(GEMINI_URL.format(model=model), json=body,
-                                   headers={"x-goog-api-key": key}, timeout=remaining)
-        except httpx.HTTPError as e:
-            last = f"transport {type(e).__name__}"
-            continue
-        if r.status_code in (404, 429, 500, 502, 503, 504):
+
+    async def one(model: str, key: str) -> dict[str, Any]:
+        global _key_idx
+        r = await _http().post(GEMINI_URL.format(model=model), json=body, headers={"x-goog-api-key": key},
+                               timeout=max(0.2, deadline - time.monotonic()))
+        if r.status_code != 200:
             if r.status_code == 429:
                 _key_idx += 1
-            last = f"{model} HTTP {r.status_code}"
-            log.warning("gemini %s, trying next model/key", last)
-            continue
-        if r.status_code != 200:
-            raise CompileError(f"gemini HTTP {r.status_code}: {r.text[:300]}")
+            raise CompileError(f"{model} HTTP {r.status_code}")
         data = r.json()
         try:
             raw = "".join(p.get("text", "") for p in data["candidates"][0]["content"]["parts"])
             parsed = json.loads(raw)
         except (KeyError, IndexError, json.JSONDecodeError) as e:
-            raise CompileError(f"gemini bad output: {str(data)[:300]}") from e
+            raise CompileError(f"{model} bad output") from e
         rules = parsed.get("rules", parsed) if isinstance(parsed, dict) else parsed
         if not isinstance(rules, list):
-            raise CompileError("gemini output has no rules list")
+            raise CompileError(f"{model} output has no rules list")
         return {str(x.get("key")): x for x in rules if isinstance(x, dict)}
+
+    # Hedged requests: start the next (model, key) when the current one fails OR is slower than HEDGE_S.
+    # The first good answer wins; the rest are cancelled. One slow/overloaded model can't eat the budget.
+    pending: set[asyncio.Task] = set()
+    launched, last = 0, "no attempt"
+
+    def launch() -> None:
+        nonlocal launched
+        model, key = order[launched % len(order)]
+        launched += 1
+        pending.add(asyncio.create_task(one(model, key)))
+
+    launch()
+    try:
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.2:
+                raise CompileError(f"compile budget exhausted ({last})")
+            done, _ = await asyncio.wait(pending, timeout=min(HEDGE_S, remaining),
+                                         return_when=asyncio.FIRST_COMPLETED)
+            for t in done:
+                pending.discard(t)
+                exc = t.exception()
+                if exc is None:
+                    return t.result()
+                last = f"{type(exc).__name__}: {exc}"
+                log.warning("gemini attempt failed (%s), hedging to next model/key", last)
+            if len(pending) < MAX_PARALLEL:
+                if launched >= len(order) and not pending:
+                    await asyncio.sleep(min(0.3, max(0.0, deadline - time.monotonic() - 0.3)))
+                launch()
+    finally:
+        for t in pending:
+            t.cancel()
 
 
 GROUP = int(os.getenv("COMPILE_GROUP", "1"))  # rules per LLM call; 1 = every rule in parallel
@@ -321,6 +344,9 @@ def repair(text: str, rule: dict) -> None:
         if len(twins) == 1:
             log.info("repair %s -> %s", name, twins[0])
             leaf["fact"] = twins[0]
+    changes = apply_outcome(text, rule)
+    if changes:
+        log.info("outcome repaired from text: %s", ", ".join(changes))
 
 
 def sanity(text: str, rule: dict) -> str | None:
@@ -330,7 +356,7 @@ def sanity(text: str, rule: dict) -> str | None:
         if f is not None and f.window is not None and not re.search(r"(?<!\d)" + str(f.window) + r"(?!\d)", text):
             return (f"{leaf['fact']} has a {f.window}-minute window but the text never says {f.window}; "
                     f"use the keyword whose window and meaning match the text exactly, or undefined.* if none does")
-    return None
+    return number_problems(text, rule) or quote_problems(text, rule)
 
 
 async def _compile_group(texts: list[str], deadline: float) -> None:
@@ -365,8 +391,8 @@ async def _compile_group(texts: list[str], deadline: float) -> None:
         raise CompileError(f"{len(todo)} rule(s) could not be compiled")
 
 
-async def compile_ruleset(ruleset: dict) -> list[dict]:
-    deadline = time.monotonic() + BUDGET_S
+async def compile_ruleset(ruleset: dict, budget: float = BUDGET_S) -> list[dict]:
+    deadline = time.monotonic() + budget
     rules = [r for r in ruleset.get("rules", []) if isinstance(r, dict) and r.get("enabled", True)]
     need, waits = [], []
     for r in rules:
@@ -392,7 +418,13 @@ async def compile_ruleset(ruleset: dict) -> list[dict]:
     return compiled
 
 
+BACKGROUND_BUDGET_S = float(os.getenv("COMPILE_BACKGROUND_S", "45"))
+
+
 def start_compile(ruleset: dict) -> asyncio.Task:
+    """Background compile (the ACK does not wait for it): generous budget, hedged retries inside."""
     async def run():
-        return await asyncio.wait_for(compile_ruleset(ruleset), BUDGET_S + 0.2)
-    return asyncio.create_task(run())
+        return await asyncio.wait_for(compile_ruleset(ruleset, BACKGROUND_BUDGET_S), BACKGROUND_BUDGET_S + 0.5)
+    task = asyncio.create_task(run())
+    task.add_done_callback(lambda t: t.cancelled() or t.exception())  # never "exception was never retrieved"
+    return task

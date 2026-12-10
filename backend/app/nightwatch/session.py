@@ -47,6 +47,7 @@ class Session:
     pending: dict[int, Pending] = field(default_factory=dict)
     given_up: set[int] = field(default_factory=set)
     next_seq: int = 1
+    rules_queue: list = field(default_factory=list)  # [(compile task, default)] not yet live, seq order
     pumping: bool = False
     gap_task: asyncio.Task | None = None
 
