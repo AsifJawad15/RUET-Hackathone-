@@ -98,11 +98,7 @@ backend/app/nightwatch/
 backend/tests/                      pytest suite + replay harness + Night 0 fixture (tests/data)
 backend/Dockerfile                  single-worker, non-root image
 scripts/replay_night.py             replay a night against any URL (--copies N runs nights concurrently)
-scripts/demo.ps1                    live demo used in the video
-scripts/compile_check.py            LLM compiler accuracy/latency benchmark
-scripts/check_deploy.sh, check_reasons.py   quick live checks
-scripts/dev/                        one-off diagnostics (model lists, latency, key type)
-VIDEO.md                            explanation video script
+scripts/demo.ps1                    live demo against the deployed API
 ```
 
 ## Run it
