@@ -7,7 +7,7 @@ The problem PDFs are NOT in this repo. Ask a teammate for `Night_Watch_Problem_S
 An HTTP API with `GET /health` → `{"status":"ok"}` and `POST /decide` (one banking event in, one JSON decision out). An automated grader streams many "nights" (one `session_id` each, several concurrently) with out-of-order, duplicated, lost and late events. Each response is graded field by field: status, decision, reason_codes, matched_rules, actions, balance_after, and every value in facts. Fraud rules arrive as **plain English** and are compiled with an LLM (Gemini) into a JSON condition language over a fixed keyword table. Each request has an 8 s timeout. After 10 PM the service must stay up and unchanged for 48 h.
 
 ## Status (as of ~7:55 PM; live URL https://ruet-hackathone-production.up.railway.app)
-DONE and tested (`cd backend; .venv\Scripts\python -m pytest -q` → 22 passed):
+DONE and tested (`cd backend; .venv\Scripts\python -m pytest -q` → 23 passed):
 - `app/main.py`: FastAPI. Parses the raw body itself (no FastAPI 422s).
 - `app/nightwatch/validate.py`: all 400 codes (MALFORMED_JSON, MISSING_FIELD, INVALID_FIELD, UNKNOWN_TYPE, UNKNOWN_SESSION, UNKNOWN_ACCOUNT).
 - `app/nightwatch/session.py`: per-night state plus the Sequencer:
@@ -50,7 +50,7 @@ Rejected on purpose:
 - **Security:** pip-audit found no known vulnerabilities; bandit found 2 low-severity notes (intentional). Bodies over 1 MB and deeply nested JSON get 400 MALFORMED_JSON.
 - **Gemini calls are hedged:** after 2.5 s without an answer, or on 429/503, the next (model, key) starts in parallel, at most 3 in flight; the first good answer wins. Gemini was badly degraded at ~7:20 PM (6–27 s latencies, many 503s). More keys help.
 - **Single process, in-memory state, `--workers 1`.** No DB, no replicas, no serverless (Vercel won't work: state would split across instances). No rate limiting (the grader bursts).
-- **The spec is silent on combining several matched rules.** We use: decision = strictest (DECLINE > HOLD > APPROVE); reason_codes = matched rules' reasons in evaluation order, de-duplicated, NONE dropped when other codes are present; freeze only if final = DECLINE and a matched DECLINE rule has freeze.
+- **Combining matched rules (confirmed by the organizer):** decision = strictest (DECLINE > HOLD > APPROVE); reason_codes = reasons of the matched rules **whose decision is the winning one**, in evaluation order, de-duplicated (NONE dropped when other codes are present); freeze only if final = DECLINE and a matched DECLINE rule has freeze. Duplicates may differ only in `received_at`, which we already ignore.
 - Money-in and steps 2/3 (frozen / insufficient funds) return `facts: {}`. Non-money events return the plain ACK.
 - `received_at < ts` → 400 INVALID_FIELD. Timestamps must be `YYYY-MM-DDTHH:MM:SS±HH:MM`.
 - Gemini: `gemini-2.5-flash` is unavailable to new keys. `gemini-3.5-flash` is too slow (~9.7 s). The default chain is `gemini-3.5-flash-lite,gemini-3.1-flash-lite,gemini-flash-lite-latest`: 14/15 on the corpus at ~2 s per ruleset.

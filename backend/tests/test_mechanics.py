@@ -155,7 +155,8 @@ async def test_multiple_matches_strictest_wins(post):
     await post(start(rules=rules))
     s, b = await post(transfer(2, 1, 20000))
     assert b["decision"] == "DECLINE" and b["matched_rules"] == ["R1", "R2", "R3"]
-    assert b["reason_codes"] == ["MULE_ACTIVITY", "ACCOUNT_TAKEOVER"] and b["actions"] == []
+    # organizer clarification: only reasons of rules whose decision won (R2 DECLINE), not R1's HOLD reason
+    assert b["reason_codes"] == ["ACCOUNT_TAKEOVER"] and b["actions"] == []
 
 
 # ---------------------------------------------------------------- ordering + idempotency
@@ -320,3 +321,14 @@ async def test_nw03_unverified_translation_is_not_cached(monkeypatch):
     out = await c.compile_ruleset(rs, budget=0.8)
     assert out[0]["when"]["value"] == 77          # best effort for this night only...
     assert c._h(text) not in c._cache             # ...never cached for other nights
+
+
+async def test_reason_codes_only_from_winning_decision(post):
+    rules = [rule("W1", 1, "t-w1", BIG, "DECLINE", "MULE_ACTIVITY", False),
+             rule("W2", 2, "t-w2", BIG, "HOLD", "CARD_TESTING", False),
+             rule("W3", 3, "t-w3", BIG, "DECLINE", "ACCOUNT_TAKEOVER", False),
+             rule("W4", 4, "t-w4", BIG, "DECLINE", "MULE_ACTIVITY", False)]
+    await post(start(rules=rules))
+    s, b = await post(transfer(2, 1, 20000))
+    assert b["decision"] == "DECLINE" and b["matched_rules"] == ["W1", "W2", "W3", "W4"]
+    assert b["reason_codes"] == ["MULE_ACTIVITY", "ACCOUNT_TAKEOVER"]  # W2's HOLD reason excluded, deduped

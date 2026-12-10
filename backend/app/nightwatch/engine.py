@@ -116,7 +116,8 @@ def run_rules(compiled: list[dict], default: dict, ctx: FactContext) -> dict:
 
     decision = max((r["then"]["decision"] for r in matched), key=SEVERITY.__getitem__)
     reasons: list[str] = []
-    for r in matched:
+    # Organizer clarification: reasons come only from matched rules whose decision is the winning one
+    for r in (m for m in matched if m["then"]["decision"] == decision):
         code = r["then"]["reason"]
         if code not in reasons:
             reasons.append(code)
