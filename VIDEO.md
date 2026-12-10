@@ -51,7 +51,7 @@ Before recording, open these tabs:
 **Zoom:** each "# step N" comment; then `engine.py` lines **10–11** (`_is_num`: `not isinstance(x, bool)`, so a boolean is never a number) and the `compare()` lines 36–40 (missing → false).
 
 **Bolo:**
-> Money event e spec er 7-step pipeline follow kori: frozen account check, balance check, rule engine, hourly analyst **hold capacity**, freeze, ar finally ledger update. Shob amount integer Taka, float ekdom nai. Rule gula je **features** pore, jemon "last 10 minute e koyta payment", shegula keyword table theke **declarative spec** hishebe likhsi. 50 tar moto feature, ekta generic evaluator. Operators **strict**: boolean kokhono number na, missing value hole condition false. Spec ja bole, exactly tai.
+> Money event e spec er 7-step pipeline follow kori: frozen account check, balance check, rule engine, hourly analyst **hold capacity**, freeze, ar finally ledger update. Shob amount integer Taka, float ekdom nai. Rule gula je **features** pore, jemon "last 10 minute e koyta payment", shegula keyword table theke **declarative spec** hishebe likhsi. 50 tar moto feature, ekta generic evaluator. Operators **strict**: boolean kokhono number na, missing value hole condition false. Ar onek rule ekshathe match korle **strictest decision** jete: DECLINE, tarpor HOLD, tarpor APPROVE. Reason code ashe shudhu winning decision er rule theke, ekdom organizer er clarification moto. Spec ja bole, exactly tai.
 
 ---
 
@@ -77,10 +77,10 @@ backend\.venv\Scripts\python scripts\replay_night.py backend\tests\data\Night_Wa
 cd backend; .\.venv\Scripts\python -m pytest -q; .\.venv\Scripts\python -m pip_audit -r requirements.txt
 ```
 then `requirements.txt` (pinned versions), `main.py` lines **48–55** (body limit, nested JSON), `pipeline.py` line **77** `process()` (rollback snapshot).
-**Zoom:** "22 passed", "No known vulnerabilities found", the `snapshot = (...)` line.
+**Zoom:** "23 passed", "No known vulnerabilities found", the `snapshot = (...)` line.
 
 **Bolo:**
-> Security niye: dependency gula **pip-audit** diye scan korsi, kono known vulnerability nai, ar version **pin** kora. **Bandit** static scan clean. 1 MB er beshi body ba deeply nested JSON e crash na kore 400 dei. API key shudhu environment variable e, code e na. Container **non-root** user e chole. Customer er memo kokhono LLM e jay na, tai **prompt injection** er risk nai. Ar processing er majhe error hole **rollback** hoy, tai taka kokhono half-move hoy na. Total **22 ta automated test**: Night 0, ledger, gap timeout, burst, protita error code.
+> Security niye: dependency gula **pip-audit** diye scan korsi, kono known vulnerability nai, ar version **pin** kora. **Bandit** static scan clean. 1 MB er beshi body ba deeply nested JSON e crash na kore 400 dei. API key shudhu environment variable e, code e na. Container **non-root** user e chole. Customer er memo kokhono LLM e jay na, tai **prompt injection** er risk nai. Ar processing er majhe error hole **rollback** hoy, tai taka kokhono half-move hoy na. Total **23 ta automated test**: Night 0, ledger, gap timeout, burst, protita error code.
 
 ---
 
