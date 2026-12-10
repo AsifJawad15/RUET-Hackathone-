@@ -75,6 +75,20 @@ async def resolve_rules(s: Session, arrived: float) -> None:
 
 
 async def process(s: Session, p: Pending) -> Result:
+    """Unit of work for one event: if anything raises, the night's money state is rolled back so the
+    stored 500 and the balances agree (the event then has no effect, like a lost event)."""
+    snapshot = (dict(s.accounts), {k: dict(v) for k, v in s.holds.items()}, set(s.frozen),
+                set(s.fraud_payees), dict(s.holds_used), dict(s.decisions), len(s.history))
+    try:
+        return await _process(s, p)
+    except Exception:
+        (s.accounts, s.holds, s.frozen, s.fraud_payees, s.holds_used, s.decisions, n) = snapshot
+        del s.history[n:]
+        s.by_seq.pop(p.event["seq"], None)
+        raise
+
+
+async def _process(s: Session, p: Pending) -> Result:
     ev = p.event
     t = ev["type"]
     ts = parse_ts(ev["ts"]).timestamp()

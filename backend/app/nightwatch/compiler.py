@@ -138,8 +138,8 @@ def check_condition(c: Any, depth: int = 0) -> dict:
     if not isinstance(fact, str) or op not in OPERATORS:
         raise CompileError(f"bad leaf {c!r}")
     value = _norm_value(c.get("value"))
-    if op in ("gt", "gte", "lt", "lte") and not _num(value):
-        raise CompileError(f"{op} needs a number: {c!r}")
+    if op in ("gt", "gte", "lt", "lte") and not (isinstance(value, int) and not isinstance(value, bool)):
+        raise CompileError(f"{op} needs a whole number: {c!r}")
     if op in ("in", "not_in", "contains_any") and not isinstance(value, list):
         raise CompileError(f"{op} needs a list: {c!r}")
     if op == "contains_any" and not all(isinstance(x, str) for x in value):
@@ -168,7 +168,8 @@ def _h(text: str) -> str:
     return hashlib.sha256(text.encode()).hexdigest()
 
 
-_cache: dict[str, dict] = {}
+_cache: dict[str, dict] = {}        # verified translations (passed every check), shared by all nights
+_unverified: dict[str, dict] = {}   # best-effort translations, never served from cache
 _inflight: dict[str, asyncio.Future] = {}
 _client: httpx.AsyncClient | None = None
 
@@ -370,7 +371,7 @@ async def _request(provider: str, model: str, key: str, user: str, deadline: flo
     return by_key.get("r0", rules[0])
 
 
-async def _compile_one(text: str, deadline: float) -> dict:
+async def _compile_one(text: str, deadline: float) -> tuple[dict, bool]:
     """Router + verifier for one rule text.
 
     Requests go out in routing order and are hedged: a new (provider, model, key) starts when one fails or is
@@ -406,7 +407,7 @@ async def _compile_one(text: str, deadline: float) -> dict:
             if remaining <= 0.2:
                 if fallback is not None:
                     log.warning("using best-effort translation (checks not all passed) for %r", text[:60])
-                    return fallback
+                    return fallback, False
                 raise CompileError(f"compile budget exhausted ({last})")
             done, _ = await asyncio.wait(pending, timeout=min(HEDGE_S, remaining),
                                          return_when=asyncio.FIRST_COMPLETED)
@@ -420,7 +421,7 @@ async def _compile_one(text: str, deadline: float) -> dict:
                 rule, problem, info = t.result()
                 if problem is None:
                     log.info("compiled by %s (%s)", info, "hard" if hard else "easy")
-                    return rule
+                    return rule, True
                 log.warning("%s failed checks: %s", info, problem)
                 if fallback is None:
                     fallback = rule
@@ -439,7 +440,12 @@ async def _compile_one(text: str, deadline: float) -> dict:
 
 async def _compile_group(texts: list[str], deadline: float) -> None:
     for t in texts:
-        _cache[_h(t)] = await _compile_one(t, deadline)
+        rule, verified = await _compile_one(t, deadline)
+        if verified:
+            _cache[_h(t)] = rule
+            _unverified.pop(_h(t), None)
+        else:  # usable for this ruleset only; the next ruleset with this text compiles it again
+            _unverified[_h(t)] = rule
 
 
 async def compile_ruleset(ruleset: dict, budget: float = BUDGET_S) -> list[dict]:
@@ -461,7 +467,7 @@ async def compile_ruleset(ruleset: dict, budget: float = BUDGET_S) -> list[dict]
 
     compiled = []
     for r in rules:
-        body = _cache.get(_h(r["text"]))
+        body = _cache.get(_h(r["text"])) or _unverified.get(_h(r["text"]))
         if body is None:
             raise CompileError(f"rule {r.get('id')} not compiled")
         compiled.append({"id": r["id"], "priority": r["priority"], "enabled": True, **body})

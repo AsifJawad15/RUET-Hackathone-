@@ -5,7 +5,8 @@ from typing import Any
 
 from app.nightwatch.keywords import EVENT_TYPES, MONEY_TYPES
 
-TS_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(Z|[+-]\d{2}:\d{2})$")
+# §7.2: "Timestamps are always sent as YYYY-MM-DDTHH:MM:SS+06:00" (whole seconds, Bangladesh time)
+TS_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+06:00$")
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 SEGMENTS = {"STUDENT", "SALARIED", "BUSINESS", "ELDERLY", "EXPAT_FAMILY", "GENERAL"}
@@ -206,6 +207,10 @@ def validate(ev: Any, sessions: dict) -> str | None:
             if t in MONEY_TYPES:
                 if ev["account_id"] not in session.accounts:
                     raise Invalid("UNKNOWN_ACCOUNT")
+                # §7.4: account_id is "always the account of the event's customer"
+                owner = session.owners.get(ev["account_id"])
+                if owner is not None and owner != ev["customer"]["id"]:
+                    raise Invalid("INVALID_FIELD")
                 if t == "TRANSFER" and ev["rail"] == "INTERNAL" \
                         and ev["counterparty"]["account_id"] not in session.accounts:
                     raise Invalid("UNKNOWN_ACCOUNT")

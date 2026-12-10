@@ -1,7 +1,11 @@
 import copy
 
+import pytest
+
 from tests.conftest import NIGHT0
 from tests.replay import load, replay
+
+pytestmark = pytest.mark.skipif(NIGHT0 is None, reason="Night 0 file not found: set NIGHT0_PATH")
 
 
 async def test_night0_matches_expected(post):

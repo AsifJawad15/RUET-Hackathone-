@@ -32,6 +32,7 @@ class Session:
     sid: str
     config: dict
     accounts: dict[str, int]                      # account_id -> available balance
+    owners: dict[str, str]                        # account_id -> customer_id (config.accounts)
     gap_ms: int
     hold_capacity: int
     rules: list[dict] = field(default_factory=list)   # compiled live ruleset
@@ -57,6 +58,7 @@ class Session:
         return cls(
             sid=ev["session_id"], config=cfg,
             accounts={a["account_id"]: a["balance"] for a in cfg["accounts"]},
+            owners={a["account_id"]: a["customer_id"] for a in cfg["accounts"]},
             gap_ms=cfg["gap_timeout_ms"], hold_capacity=cfg["hold_capacity_per_hour"],
             default=dict(cfg["rules"].get("default") or {"decision": "APPROVE", "reason": "NONE"}),
         )

@@ -7,7 +7,7 @@ The problem PDFs are NOT in this repo. Ask a teammate for `Night_Watch_Problem_S
 An HTTP API with `GET /health` → `{"status":"ok"}` and `POST /decide` (one banking event in, one JSON decision out). An automated grader streams many "nights" (one `session_id` each, several concurrently) with out-of-order, duplicated, lost and late events. Each response is graded field by field: status, decision, reason_codes, matched_rules, actions, balance_after, and every value in facts. Fraud rules arrive as **plain English** and are compiled with an LLM (Gemini) into a JSON condition language over a fixed keyword table. Each request has an 8 s timeout. After 10 PM the service must stay up and unchanged for 48 h.
 
 ## Status (as of ~7:55 PM; live URL https://ruet-hackathone-production.up.railway.app)
-DONE and tested (`cd backend; .venv\Scripts\python -m pytest -q` → 18 passed):
+DONE and tested (`cd backend; .venv\Scripts\python -m pytest -q` → 22 passed):
 - `app/main.py`: FastAPI. Parses the raw body itself (no FastAPI 422s).
 - `app/nightwatch/validate.py`: all 400 codes (MALFORMED_JSON, MISSING_FIELD, INVALID_FIELD, UNKNOWN_TYPE, UNKNOWN_SESSION, UNKNOWN_ACCOUNT).
 - `app/nightwatch/session.py`: per-night state plus the Sequencer:
@@ -23,6 +23,20 @@ DONE and tested (`cd backend; .venv\Scripts\python -m pytest -q` → 18 passed):
   - schema validation with retry; deterministic window `repair()` and `sanity()` check.
 - `app/nightwatch/seed_rules.json`: Night 0 rules compiled by hand (lets tests run offline; `NW_NO_SEED=1` disables it).
 - Verified live: `scripts/replay_night.py` on Night 0, 5 copies at once against local uvicorn with real Gemini → 0 mismatches, compile ≈2 s.
+
+## Audit response (audit report reviewed ~8:05 PM)
+Fixed:
+- NW-04: event fields not listed for the event's type, or not in the keyword table, read as missing (`keywords.TYPE_FIELDS`, `facts.field`).
+- NW-05: timestamps must be exactly `+06:00`.
+- NW-06: account/customer owner mismatch → 400 INVALID_FIELD.
+- NW-07: a per-event unit of work rolls the money state back on an exception.
+- NW-03: unverified translations are never cached; thresholds must be integers.
+- NW-09: portable Night 0 fixture (`tests/data`, `NIGHT0_PATH`); deps pinned.
+
+Rejected on purpose:
+- NW-01/NW-10: spec §1.8 says the expected answer is always the ACK, so a 422 only loses that event's checks.
+- NW-02: the early-ACK trade-off.
+- NW-08: no durable store, by design for the competition.
 
 ## Decisions and assumptions (don't silently change them)
 - **SESSION_START / RULES_UPDATE are ACKed immediately; rules compile in the background** (the expected answer is always the ACK, §1.8). A money-out event waits for a still-running compile until 7.2 s after *its own* arrival (`RULE_WAIT_S`). If the newest ruleset is still compiling at that point, or failed, the newest *older* compiled ruleset is used (`pipeline.resolve_rules`, `Session.rules_queue`). The service never returns 422.

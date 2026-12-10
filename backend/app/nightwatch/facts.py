@@ -5,7 +5,7 @@ Missing is represented by None (the spec treats missing and null the same).
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
-from app.nightwatch.keywords import BUILTINS, FEATURES, OUT_TYPES, Feature
+from app.nightwatch.keywords import BUILTINS, EVENT_FIELDS, FEATURES, OUT_TYPES, Feature, field_applies
 
 DHAKA = timezone(timedelta(hours=6))
 
@@ -17,6 +17,14 @@ def get_path(obj: Any, path: str) -> Any:
             return None
         cur = cur[part]
     return cur
+
+
+def field(ev: dict, path: str) -> Any:
+    """Read an event field the way the spec defines it: only fields of the event's own type (§7.3) exist;
+    anything else that happens to be in the JSON is ignored (§7.2) and reads as missing."""
+    if not field_applies(ev.get("type"), path):
+        return None
+    return get_path(ev, path)
 
 
 def parse_ts(s: str) -> datetime:
@@ -52,7 +60,8 @@ class FactContext:
 
     def _compute(self, name: str) -> Any:
         if name.startswith("event."):
-            return get_path(self.event, name[6:])
+            # only keywords of the table (§2) on an event type that carries them; anything else is missing
+            return field(self.event, name[6:]) if name in EVENT_FIELDS else None
         if name in FEATURES:
             return self._feature(FEATURES[name])
         if name in BUILTINS:
@@ -69,13 +78,13 @@ class FactContext:
         if name == "txn.hour":
             return datetime.fromtimestamp(self.ts, DHAKA).hour if out else None
         if name == "txn.geo_is_home":
-            geo = e.get("geo")
+            geo = field(e, "geo")
             if not out or geo is None:
                 return None
-            home = get_path(e, "customer.home_geo")
+            home = field(e, "customer.home_geo")
             return geo == home
         if name == "txn.amount_pct_of_monthly_avg":
-            amt, avg = e.get("amount"), get_path(e, "customer.avg_monthly_out")
+            amt, avg = field(e, "amount"), field(e, "customer.avg_monthly_out")
             if not out or not _is_int(amt):
                 return None
             avg = avg if _is_int(avg) else 0
@@ -95,12 +104,12 @@ class FactContext:
         if name == "counterparty.confirmed_fraud":
             return cp.get("account_id") in self.fraud_payees
         if name == "counterparty.mins_since_beneficiary_add":
-            cust, acct = get_path(e, "customer.id"), cp.get("account_id")
+            cust, acct = field(e, "customer.id"), cp.get("account_id")
             if cust is None or acct is None:
                 return None
             for past, pts in reversed(self.history):
-                if (past.get("type") == "BENEFICIARY_ADD" and get_path(past, "customer.id") == cust
-                        and get_path(past, "beneficiary.account_id") == acct):
+                if (past.get("type") == "BENEFICIARY_ADD" and field(past, "customer.id") == cust
+                        and field(past, "beneficiary.account_id") == acct):
                     return int((self.ts - pts) // 60)
             return None
         return None
@@ -109,13 +118,13 @@ class FactContext:
     def _qualifies(self, f: Feature, ev: dict, key_value: Any) -> bool:
         if ev.get("type") not in f.types:
             return False
-        kv = get_path(ev, f.key)
+        kv = field(ev, f.key)
         if kv is None or not (type(kv) is type(key_value) and kv == key_value):
             return False
         return f.where(ev) if f.where else True
 
     def _feature(self, f: Feature) -> Any:
-        key_value = get_path(self.event, f.key)
+        key_value = field(self.event, f.key)
         if key_value is None:
             return None  # current event has no value at the key -> missing
 
@@ -131,17 +140,17 @@ class FactContext:
         if f.kind == "count":
             return len(matches)
         if f.kind == "distinct":
-            vals = {_typed(v) for ev, _ in matches if (v := get_path(ev, f.value)) is not None}
+            vals = {_typed(v) for ev, _ in matches if (v := field(ev, f.value)) is not None}
             return len(vals)
         if f.kind == "sum":
-            return sum(v for ev, _ in matches if _is_int(v := get_path(ev, f.value)))
+            return sum(v for ev, _ in matches if _is_int(v := field(ev, f.value)))
         if f.kind == "max":
-            vals = [v for ev, _ in matches if _is_int(v := get_path(ev, f.value))]
+            vals = [v for ev, _ in matches if _is_int(v := field(ev, f.value))]
             return max(vals) if vals else None
         if f.kind == "latest":
             if not matches:
                 return None
-            return get_path(matches[-1][0], f.value)
+            return field(matches[-1][0], f.value)
         if f.kind == "mins_since":
             if not matches:
                 return None

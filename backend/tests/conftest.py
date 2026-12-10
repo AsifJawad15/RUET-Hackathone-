@@ -9,7 +9,12 @@ os.environ.setdefault("LOG_LEVEL", "WARNING")
 from app.main import app, sequencer  # noqa: E402
 from app.nightwatch import compiler  # noqa: E402
 
-NIGHT0 = Path(__file__).resolve().parents[3] / "BYTECITY_AIHackathon_RUET_CSEFEST_2K27" / "problem_set" / "Night_Watch_Night_0.json"
+# Night 0 file: NIGHT0_PATH env var, else tests/data/, else the sibling problem_set folder of the local setup
+_CANDIDATES = [os.getenv("NIGHT0_PATH") or "",
+               Path(__file__).parent / "data" / "Night_Watch_Night_0.json",
+               Path(__file__).resolve().parents[3] / "BYTECITY_AIHackathon_RUET_CSEFEST_2K27" / "problem_set"
+               / "Night_Watch_Night_0.json"]
+NIGHT0 = next((Path(c) for c in _CANDIDATES if c and Path(c).is_file()), None)
 
 
 @pytest.fixture

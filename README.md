@@ -45,12 +45,9 @@ The desk speaks each rule ("*If the customer's SIM was swapped 60 minutes ago or
   - Every translation is validated against the language's schema (operators, value types, decisions, reasons). An invalid one is retried with the error as feedback.
   - A deterministic check makes sure every feature's time window is actually said in the text. Same-meaning features that differ only by window are repaired automatically (for example "60 minutes" → `f.senders_to_cp_60m`, not `_30m`).
   - Concepts the keyword table does not define become `undefined.*`, which always evaluates as missing, exactly as the spec requires.
-- **Speed and reliability inside the 8-second limit:**
-  - Each rule compiles in its own parallel call.
-  - Results are cached by exact text, and concurrent nights share one in-flight call.
-  - The time budget is 6.8 s.
-  - On a 429 or 503 the compiler moves to the next model or API key, since each has its own quota.
-- If a ruleset really can't be compiled, the answer is `422 COMPILATION_FAILED` and the spec's fallback applies (default only, or the previous ruleset stays in force).
+- **Hybrid router:** easy rules try Groq first (fast); hard rules (grouping, negation, lists, quotes) make Groq and Gemini race. Calls are hedged: after 2.5 s without an answer, or on a 429/503, the next model or key starts. The first answer that passes **every** check wins. One that fails a check is used only as a last resort, for that ruleset only, and is never cached for other nights.
+- **Never blocks the 8 s limit:** `SESSION_START` and `RULES_UPDATE` are ACKed immediately, because the spec's expected answer is always the ACK (§1.8), and compilation continues in the background (budget 45 s). A money event waits for a still-running compile until 7.2 s after *its own* arrival. If the new rules still aren't ready, or failed, the previous ruleset stays in force. The service never returns 422.
+- Verified translations are cached by exact text, and concurrent nights share one in-flight call.
 
 ## Facts and features (`facts.py`, `engine.py`)
 - **Every keyword is data.** All ~50 features (`f.out_count_10m`, `f.senders_to_cp_60m`, `f.mins_since_sim_swap`, …) are one declarative spec each: kind (count / distinct / sum / max / latest / minutes since), event types, shared key (account, customer, card, device, payee), filter, window, whether the current event counts, and the empty value. One generic evaluator computes them all.
@@ -80,16 +77,19 @@ copy ..\.env.example .env   # then put GEMINI_API_KEY=key1,key2 in .env
 .\.venv\Scripts\python ..\scripts\replay_night.py <night.json> --url http://localhost:8000 --copies 5
 .\.venv\Scripts\python ..\scripts\compile_check.py
 ```
-- The tests cover Night 0 (exact expected responses, plus parallel and duplicate replays), operators, every pipeline step, hold capacity, freezes, verdicts, INTERNAL transfers, window edges, out-of-order delivery with gap timeout, stale and mismatched duplicates, a 30-request burst, all validation codes and the 422 path.
+- Tests find Night 0 via `NIGHT0_PATH` or `backend/tests/data/`. They cover Night 0 (exact expected responses, plus parallel and duplicate replays), operators, every pipeline step, hold capacity, freezes, verdicts, INTERNAL transfers, window edges, out-of-order delivery with gap timeout, stale and mismatched duplicates, a 30-request burst, all validation codes and the 422 path.
 - `compile_check.py` measures the LLM compiler's accuracy and speed on a corpus of rules written in the desk's style.
 
 ## Configuration (env)
 | Variable | Default | Meaning |
 |---|---|---|
 | `GEMINI_API_KEY` | (required) | One key, or several separated by commas (rotated on quota errors) |
+| `GROQ_API_KEY` | optional | Groq key(s) for the hybrid router (fast first attempt / backup) |
+| `ROUTER` | `hybrid` | `hybrid`, `gemini` or `groq` |
 | `GEMINI_MODEL` | `gemini-3.5-flash-lite,gemini-3.1-flash-lite,gemini-flash-lite-latest` | Model fallback chain |
 | `GEMINI_THINKING` | unset | Thinking budget (number) or level (`minimal`/`low`/…) |
-| `COMPILE_BUDGET_S` | `6.8` | Time budget per ruleset compile |
+| `COMPILE_BACKGROUND_S` | `45` | Background compile budget per ruleset |
+| `RULE_WAIT_S` | `7.2` | How long a money event may wait for a running compile |
 | `PORT` | `8000` | Port in the Docker image |
 
 Deploy: `docker build -t nightwatch backend && docker run -p 8000:8000 --env-file backend/.env nightwatch`. Run exactly one instance, never serverless or autoscaled.

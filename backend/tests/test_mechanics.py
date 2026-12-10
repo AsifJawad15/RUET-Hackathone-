@@ -266,3 +266,57 @@ async def test_hostile_bodies_get_400_not_500(client):
     assert (r.status_code, r.json()) == (400, {"error": "MALFORMED_JSON"})
     r = await client.post("/decide", content=b'{"session_id": "x", "seq": NaN}')
     assert r.status_code == 400
+
+
+# ---------------------------------------------------------------- audit regressions (NW-03..NW-07)
+async def test_nw04_unlisted_and_inapplicable_fields_are_missing(post):
+    rules = [rule("R-M", 1, "t-merchant-bd", {"fact": "event.merchant.country", "op": "eq", "value": "BD"},
+                  "DECLINE", "CARD_TESTING", True),
+             rule("R-X", 2, "t-extra-field", {"fact": "event.risk_score", "op": "gte", "value": 1},
+                  "DECLINE", "MULE_ACTIVITY", True)]
+    await post(start(rules=rules))
+    bill = ev(2, "BILL_PAY", 1, customer=CUST, account_id="A-1", amount=100, biller_category="GAS",
+              merchant={"id": "M", "category": "X", "country": "BD"}, risk_score=99)  # fields BILL_PAY doesn't have
+    s, b = await post(bill)
+    assert (b["decision"], b["matched_rules"]) == ("APPROVE", [])
+
+
+async def test_nw05_nw06_timestamp_offset_and_account_owner(post):
+    await post(start())
+    bad_ts = dict(transfer(2, 1, 10), received_at="2026-12-10T21:01:01+05:00")
+    assert await post(bad_ts) == (400, {"error": "INVALID_FIELD"})
+    wrong_owner = transfer(2, 1, 10, acct="A-1", cust=CUST2)
+    assert await post(wrong_owner) == (400, {"error": "INVALID_FIELD"})
+    s, b = await post(transfer(2, 1, 10))  # the corrected event still gets its seq's turn
+    assert s == 200 and b["balance_after"] == 99990
+
+
+async def test_nw07_exception_rolls_back_money(post, monkeypatch):
+    from app.nightwatch import pipeline
+    await post(start())
+    real = pipeline._explain
+    monkeypatch.setattr(pipeline, "_explain", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")))
+    s, b = await post(transfer(2, 1, 35, acct="A-2", cust=CUST2, cp="A-1", rail="INTERNAL", first_seen="2026-01-01"))
+    assert s == 500
+    monkeypatch.setattr(pipeline, "_explain", real)
+    s, b = await post(transfer(3, 2, 1, acct="A-2", cust=CUST2, cp="A-1", rail="INTERNAL", first_seen="2026-01-01"))
+    assert b["balance_after"] == 4999  # the failed event moved no money
+
+
+async def test_nw03_unverified_translation_is_not_cached(monkeypatch):
+    from app.nightwatch import compiler as c
+    text = "If the amount is 7 Taka or more, hold it for the analysts as mule activity and keep checking the rest."
+    calls = []
+
+    async def wrong(provider, model, key, user, deadline):
+        calls.append(1)
+        return {"when": {"fact": "event.amount", "op": "gte", "value": 77},
+                "then": {"decision": "HOLD", "reason": "MULE_ACTIVITY", "freeze": False}, "stop": False}
+    monkeypatch.setattr(c, "_request", wrong)
+    monkeypatch.setenv("GEMINI_API_KEY", "test")
+    monkeypatch.setattr(c, "HEDGE_S", 0.05)
+    rs = {"version": "T", "default": {"decision": "APPROVE", "reason": "NONE"},
+          "rules": [{"id": "R7", "priority": 1, "enabled": True, "text": text}]}
+    out = await c.compile_ruleset(rs, budget=0.8)
+    assert out[0]["when"]["value"] == 77          # best effort for this night only...
+    assert c._h(text) not in c._cache             # ...never cached for other nights

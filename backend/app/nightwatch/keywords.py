@@ -184,5 +184,33 @@ EVENT_FIELDS: dict[str, str] = {
 }
 
 
+# Problem Statement §7.3: the fields each event type carries besides the envelope. Anything else that appears
+# on an event is ignored (§7.2), so rules and features must read it as missing.
+TYPE_FIELDS: dict[str, frozenset[str]] = {k: frozenset(v) for k, v in {
+    "ANALYST_VERDICT": ("ref_seq", "verdict"),
+    "BENEFICIARY_ADD": ("customer", "beneficiary"),
+    "BILL_PAY": ("customer", "account_id", "amount", "biller_category"),
+    "CARD_TXN": ("customer", "account_id", "amount", "card_id", "merchant", "entry_mode"),
+    "DEVICE_CHANGE": ("customer", "old_device_id", "new_device_id"),
+    "LOGIN": ("customer", "device_id", "geo", "success"),
+    "MFS_CASHOUT": ("customer", "account_id", "amount", "agent_id", "geo", "memo"),
+    "PASSWORD_RESET": ("customer", "device_id", "method"),
+    "REMITTANCE_IN": ("customer", "account_id", "amount", "source_country"),
+    "RULES_UPDATE": ("rules",),
+    "SALARY_CREDIT": ("customer", "account_id", "amount", "source"),
+    "SESSION_END": (),
+    "SESSION_START": ("config",),
+    "SIM_SWAP": ("customer",),
+    "TRANSFER": ("customer", "account_id", "amount", "rail", "device_id", "geo", "counterparty", "memo"),
+}.items()}
+ENVELOPE = frozenset({"session_id", "seq", "type", "ts", "received_at"})
+
+
+def field_applies(event_type: str | None, path: str) -> bool:
+    """Whether a dotted field path (without 'event.') is part of this event type's schema."""
+    top = path.split(".", 1)[0]
+    return top in ENVELOPE or top in TYPE_FIELDS.get(event_type or "", ())
+
+
 def is_known_fact(name: str) -> bool:
     return name in FEATURES or name in BUILTINS or name.startswith("event.")
