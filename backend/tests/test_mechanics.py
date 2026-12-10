@@ -228,6 +228,8 @@ async def test_failed_compile_acks_and_keeps_previous_rules(post, monkeypatch):
     await post(start(rules=rules, cap=10))
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     monkeypatch.delenv("GEMINI_API_KEYS", raising=False)
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    monkeypatch.delenv("XAI_API_KEY", raising=False)
     upd = {"version": "R-X", "default": {"decision": "DECLINE", "reason": "NONE"},
            "rules": [{"id": "R-NEW", "priority": 1, "enabled": True, "text": "uncompilable text never seen"}]}
     e = ev(2, "RULES_UPDATE", 1, rules=upd)
@@ -254,3 +256,13 @@ async def test_slow_compile_does_not_block_ack(post, monkeypatch):
     assert b["decision"] == "ACK" and _t.monotonic() - t0 < 0.3
     s, b = await post(transfer(2, 1, 20000))
     assert b["decision"] == "HOLD" and b["matched_rules"] == ["R-S"]
+
+
+async def test_hostile_bodies_get_400_not_500(client):
+    deep = b"[" * 100000 + b"]" * 100000
+    r = await client.post("/decide", content=deep)
+    assert (r.status_code, r.json()) == (400, {"error": "MALFORMED_JSON"})
+    r = await client.post("/decide", content=b'{"a": "' + b"x" * 2_000_000 + b'"}')
+    assert (r.status_code, r.json()) == (400, {"error": "MALFORMED_JSON"})
+    r = await client.post("/decide", content=b'{"session_id": "x", "seq": NaN}')
+    assert r.status_code == 400

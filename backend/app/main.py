@@ -24,6 +24,7 @@ logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"),
 log = logging.getLogger("nightwatch")
 
 sequencer = Sequencer(process, compiler.start_compile)
+MAX_BODY = 1_000_000  # bytes
 
 
 @asynccontextmanager
@@ -46,9 +47,11 @@ async def health():
 @app.post("/decide")
 async def decide(request: Request):
     raw = await request.body()
+    if len(raw) > MAX_BODY:  # an event is a few KB; refuse to parse megabytes
+        return JSONResponse({"error": "MALFORMED_JSON"}, 400)
     try:
         ev = json.loads(raw)
-    except (ValueError, UnicodeDecodeError):
+    except (ValueError, UnicodeDecodeError, RecursionError):  # RecursionError: absurdly nested JSON
         return JSONResponse({"error": "MALFORMED_JSON"}, 400)
     if not isinstance(ev, dict):
         return JSONResponse({"error": "MALFORMED_JSON"}, 400)

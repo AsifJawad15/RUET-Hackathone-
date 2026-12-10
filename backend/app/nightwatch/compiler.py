@@ -188,104 +188,6 @@ def _http() -> httpx.AsyncClient:
     return _client
 
 
-_key_idx = 0
-
-
-def _keys() -> list[str]:
-    raw = os.getenv("GEMINI_API_KEYS") or os.getenv("GEMINI_API_KEY") or ""
-    return [k.strip() for k in raw.split(",") if k.strip()]
-
-
-_calls = 0
-HEDGE_S = float(os.getenv("COMPILE_HEDGE_S", "2.5"))   # start a backup request after this long
-MAX_PARALLEL = 3                                      # at most this many requests in flight per group
-
-
-def _thinking() -> dict | None:
-    """GEMINI_THINKING: a number -> thinkingBudget, a word (minimal/low/medium/high) -> thinkingLevel."""
-    v = os.getenv("GEMINI_THINKING")
-    if not v:
-        return None
-    return {"thinkingBudget": int(v)} if v.lstrip("-").isdigit() else {"thinkingLevel": v}
-
-
-async def _call_gemini(texts: dict[str, str], deadline: float, notes: dict[str, str] | None = None) -> dict[str, Any]:
-    global _key_idx, _calls
-    keys = _keys()
-    if not keys:
-        raise CompileError("GEMINI_API_KEY is not set")
-    _calls += 1
-    models = [m.strip() for m in os.getenv("GEMINI_MODEL", DEFAULT_MODELS).split(",") if m.strip()]
-    # every (model, key) pair has its own free-tier quota: walk them on 429/503
-    pairs = [(m, k) for m in models for k in keys]
-    start = (_key_idx + _calls) % len(keys)  # spread parallel calls across keys, primary model first
-    user = "Compile these rules:\n" + json.dumps(
-        [{"key": k, "text": t} for k, t in texts.items()], ensure_ascii=False, indent=1)
-    gen: dict[str, Any] = {"temperature": 0, "responseMimeType": "application/json"}
-    if (tc := _thinking()) is not None:
-        gen["thinkingConfig"] = tc
-    if notes:
-        user += "\n\nCorrections from a previous attempt (fix them):\n" + json.dumps(notes, ensure_ascii=False)
-    body = {"systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
-            "contents": [{"role": "user", "parts": [{"text": user}]}],
-            "generationConfig": gen}
-
-    order = [pairs[(i * len(keys) + (start + j) % len(keys))] for i in range(len(models)) for j in range(len(keys))]
-
-    async def one(model: str, key: str) -> dict[str, Any]:
-        global _key_idx
-        r = await _http().post(GEMINI_URL.format(model=model), json=body, headers={"x-goog-api-key": key},
-                               timeout=max(0.2, deadline - time.monotonic()))
-        if r.status_code != 200:
-            if r.status_code == 429:
-                _key_idx += 1
-            raise CompileError(f"{model} HTTP {r.status_code}")
-        data = r.json()
-        try:
-            raw = "".join(p.get("text", "") for p in data["candidates"][0]["content"]["parts"])
-            parsed = json.loads(raw)
-        except (KeyError, IndexError, json.JSONDecodeError) as e:
-            raise CompileError(f"{model} bad output") from e
-        rules = parsed.get("rules", parsed) if isinstance(parsed, dict) else parsed
-        if not isinstance(rules, list):
-            raise CompileError(f"{model} output has no rules list")
-        return {str(x.get("key")): x for x in rules if isinstance(x, dict)}
-
-    # Hedged requests: start the next (model, key) when the current one fails OR is slower than HEDGE_S.
-    # The first good answer wins; the rest are cancelled. One slow/overloaded model can't eat the budget.
-    pending: set[asyncio.Task] = set()
-    launched, last = 0, "no attempt"
-
-    def launch() -> None:
-        nonlocal launched
-        model, key = order[launched % len(order)]
-        launched += 1
-        pending.add(asyncio.create_task(one(model, key)))
-
-    launch()
-    try:
-        while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0.2:
-                raise CompileError(f"compile budget exhausted ({last})")
-            done, _ = await asyncio.wait(pending, timeout=min(HEDGE_S, remaining),
-                                         return_when=asyncio.FIRST_COMPLETED)
-            for t in done:
-                pending.discard(t)
-                exc = t.exception()
-                if exc is None:
-                    return t.result()
-                last = f"{type(exc).__name__}: {exc}"
-                log.warning("gemini attempt failed (%s), hedging to next model/key", last)
-            if len(pending) < MAX_PARALLEL:
-                if launched >= len(order) and not pending:
-                    await asyncio.sleep(min(0.3, max(0.0, deadline - time.monotonic() - 0.3)))
-                launch()
-    finally:
-        for t in pending:
-            t.cancel()
-
-
 GROUP = int(os.getenv("COMPILE_GROUP", "1"))  # rules per LLM call; 1 = every rule in parallel
 
 
@@ -359,36 +261,185 @@ def sanity(text: str, rule: dict) -> str | None:
     return number_problems(text, rule) or quote_problems(text, rule)
 
 
+_key_idx = 0
+
+
+def _split(raw: str | None) -> list[str]:
+    return [k.strip() for k in (raw or "").split(",") if k.strip()]
+
+
+def _keys() -> list[str]:
+    return _split(os.getenv("GEMINI_API_KEYS") or os.getenv("GEMINI_API_KEY"))
+
+
+def _groq_keys() -> list[str]:
+    keys = _split(os.getenv("GROQ_API_KEY"))
+    # a Groq key (gsk_...) pasted under XAI_API_KEY also works
+    keys += [k for k in _split(os.getenv("XAI_API_KEY")) if k.startswith("gsk_")]
+    return keys
+
+
+HEDGE_S = float(os.getenv("COMPILE_HEDGE_S", "2.5"))   # start a backup request after this long
+MAX_PARALLEL = 4                                      # at most this many requests in flight per rule
+GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
+DEFAULT_GROQ_MODELS = "openai/gpt-oss-120b,qwen/qwen3.8-27b"
+
+
+def _thinking() -> dict | None:
+    """GEMINI_THINKING: a number -> thinkingBudget, a word (minimal/low/medium/high) -> thinkingLevel."""
+    v = os.getenv("GEMINI_THINKING")
+    if not v:
+        return None
+    return {"thinkingBudget": int(v)} if v.lstrip("-").isdigit() else {"thinkingLevel": v}
+
+
+HARD_WORDS = re.compile(r"\b(either|both|all of these|any one of|not the case|three things|four things|"
+                        r"one of these|none of these|on top of|come together|contains any)\b", re.IGNORECASE)
+
+
+def is_hard(text: str) -> bool:
+    """Router: nested grouping, negation, lists or several conditions make a rule 'hard'."""
+    conditions = len(re.findall(r"\b(and|or)\b", text, re.IGNORECASE))
+    return bool(HARD_WORDS.search(text)) or conditions >= 3 or '"' in text or len(text) > 320
+
+
+def _attempts(hard: bool) -> list[tuple[str, str, str]]:
+    """(provider, model, key) in routing order. Easy rules: fast Groq first. Hard: Groq and Gemini interleaved."""
+    gem = [("gemini", m, k) for m in _split(os.getenv("GEMINI_MODEL", DEFAULT_MODELS)) for k in _keys()]
+    if gem:  # rotate keys so concurrent calls spread across quotas
+        n = len(_keys())
+        shift = _key_idx % n
+        gem = [gem[(i // n) * n + (i % n + shift) % n] for i in range(len(gem))]
+    groq = [("groq", m, k) for m in _split(os.getenv("GROQ_MODEL", DEFAULT_GROQ_MODELS)) for k in _groq_keys()]
+    if os.getenv("ROUTER", "hybrid") == "gemini":
+        return gem
+    if os.getenv("ROUTER") == "groq":
+        return groq
+    if not hard:
+        return groq[:1] + gem + groq[1:]
+    out = []
+    for i in range(max(len(gem), len(groq))):
+        out += groq[i:i + 1] + gem[i:i + 1]
+    return out
+
+
+def _user_message(text: str, note: str | None) -> str:
+    user = "Compile these rules:\n" + json.dumps([{"key": "r0", "text": text}], ensure_ascii=False, indent=1)
+    if note:
+        user += "\n\nCorrections from a previous attempt (fix them):\n" + json.dumps({"r0": note}, ensure_ascii=False)
+    return user
+
+
+async def _request(provider: str, model: str, key: str, user: str, deadline: float) -> Any:
+    """One LLM call. Returns the raw rule object for key r0."""
+    global _key_idx
+    timeout = max(0.2, deadline - time.monotonic())
+    if provider == "gemini":
+        gen: dict[str, Any] = {"temperature": 0, "responseMimeType": "application/json"}
+        if (tc := _thinking()) is not None:
+            gen["thinkingConfig"] = tc
+        body = {"systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
+                "contents": [{"role": "user", "parts": [{"text": user}]}], "generationConfig": gen}
+        r = await _http().post(GEMINI_URL.format(model=model), json=body, headers={"x-goog-api-key": key},
+                               timeout=timeout)
+    else:
+        body = {"model": model, "temperature": 0, "response_format": {"type": "json_object"},
+                "messages": [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": user}]}
+        if "gpt-oss" in model:
+            body["reasoning_effort"] = os.getenv("GROQ_REASONING", "medium")
+        r = await _http().post(GROQ_URL, json=body, headers={"Authorization": f"Bearer {key}"}, timeout=timeout)
+    if r.status_code != 200:
+        if r.status_code == 429:
+            _key_idx += 1
+        raise CompileError(f"{provider}:{model} HTTP {r.status_code}")
+    data = r.json()
+    try:
+        if provider == "gemini":
+            raw = "".join(p.get("text", "") for p in data["candidates"][0]["content"]["parts"])
+        else:
+            raw = data["choices"][0]["message"]["content"]
+        parsed = json.loads(raw)
+    except (KeyError, IndexError, TypeError, json.JSONDecodeError) as e:
+        raise CompileError(f"{provider}:{model} bad output") from e
+    rules = parsed.get("rules", parsed) if isinstance(parsed, dict) else parsed
+    if isinstance(rules, dict):
+        rules = [rules]
+    if not isinstance(rules, list) or not rules:
+        raise CompileError(f"{provider}:{model} output has no rules")
+    by_key = {str(x.get("key")): x for x in rules if isinstance(x, dict)}
+    return by_key.get("r0", rules[0])
+
+
+async def _compile_one(text: str, deadline: float) -> dict:
+    """Router + verifier for one rule text.
+
+    Requests go out in routing order and are hedged: a new (provider, model, key) starts when one fails or is
+    slower than HEDGE_S. Every answer is validated, repaired and checked deterministically (schema, outcome
+    words, numbers, quoted values, windows). The first answer that passes ALL checks wins. An answer that
+    fails a check is kept as a fallback and the next request carries a correction note."""
+    order = _attempts(is_hard(text))
+    if not order:
+        raise CompileError("no LLM key configured (GEMINI_API_KEY / GROQ_API_KEY)")
+    hard = is_hard(text)
+    pending: dict[asyncio.Task, str] = {}
+    launched, last, note = 0, "no attempt", None
+    fallback: dict | None = None
+
+    async def one(provider: str, model: str, key: str, note_: str | None):
+        t0 = time.monotonic()
+        rule = check_rule(await _request(provider, model, key, _user_message(text, note_), deadline))
+        repair(text, rule)
+        return rule, sanity(text, rule), f"{provider}:{model} {time.monotonic() - t0:.1f}s"
+
+    def launch() -> None:
+        nonlocal launched
+        provider, model, key = order[launched % len(order)]
+        launched += 1
+        pending[asyncio.create_task(one(provider, model, key, note))] = f"{provider}:{model}"
+
+    launch()
+    if hard and len(order) > 1:
+        launch()  # hard rule: two different providers race from the start
+    try:
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.2:
+                if fallback is not None:
+                    log.warning("using best-effort translation (checks not all passed) for %r", text[:60])
+                    return fallback
+                raise CompileError(f"compile budget exhausted ({last})")
+            done, _ = await asyncio.wait(pending, timeout=min(HEDGE_S, remaining),
+                                         return_when=asyncio.FIRST_COMPLETED)
+            for t in done:
+                who = pending.pop(t)
+                exc = t.exception()
+                if exc is not None:
+                    last = f"{who}: {exc}"
+                    log.warning("llm attempt failed (%s), hedging", last)
+                    continue
+                rule, problem, info = t.result()
+                if problem is None:
+                    log.info("compiled by %s (%s)", info, "hard" if hard else "easy")
+                    return rule
+                log.warning("%s failed checks: %s", info, problem)
+                if fallback is None:
+                    fallback = rule
+                note = problem  # the next request gets the correction
+            if len(pending) < MAX_PARALLEL and (done or not pending or True):
+                if launched >= 3 * len(order):
+                    if not pending:
+                        await asyncio.sleep(min(0.3, max(0.0, deadline - time.monotonic() - 0.3)))
+                    if pending:
+                        continue
+                launch()
+    finally:
+        for t in pending:
+            t.cancel()
+
+
 async def _compile_group(texts: list[str], deadline: float) -> None:
-    todo = {f"r{i}": t for i, t in enumerate(texts)}
-    notes: dict[str, str] = {}
-    best: dict[str, dict] = {}
-    for round_ in range(2):
-        if not todo:
-            break
-        out = await _call_gemini(todo, deadline, notes)
-        failed, notes = {}, {}
-        for k, t in todo.items():
-            try:
-                rule = check_rule(out.get(k))
-            except CompileError as e:
-                log.warning("invalid compile (round %d) for %r: %s", round_, t[:80], e)
-                failed[k], notes[k] = t, f"invalid output: {e}"
-                continue
-            repair(t, rule)
-            note = sanity(t, rule)
-            if note and round_ == 0 and deadline - time.monotonic() > 2.5:
-                log.warning("sanity retry for %r: %s", t[:60], note)
-                best[k], failed[k], notes[k] = rule, t, note
-                continue
-            _cache[_h(t)] = rule
-        todo = failed
-    for k, t in todo.items():  # retry failed or ran out of time: keep the first valid translation
-        if k in best:
-            _cache[_h(t)] = best[k]
-    todo = {k: t for k, t in todo.items() if _h(t) not in _cache}
-    if todo:
-        raise CompileError(f"{len(todo)} rule(s) could not be compiled")
+    for t in texts:
+        _cache[_h(t)] = await _compile_one(t, deadline)
 
 
 async def compile_ruleset(ruleset: dict, budget: float = BUDGET_S) -> list[dict]:

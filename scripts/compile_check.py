@@ -11,7 +11,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "backend"))
 from dotenv import load_dotenv  # noqa: E402
 
 load_dotenv(os.path.join(os.path.dirname(__file__), "..", "backend", ".env"))
-os.environ["COMPILE_BUDGET_S"] = os.getenv("COMPILE_BUDGET_S", "30")
+os.environ["COMPILE_BUDGET_S"] = os.getenv("COMPILE_BUDGET_S", "12")
 
 from app.nightwatch import compiler  # noqa: E402
 from tests.compile_corpus import CORPUS, canon  # noqa: E402
@@ -20,7 +20,14 @@ BATCH = 4  # rules per ruleset, like a real night
 
 
 async def run(spec: str) -> None:
-    model, _, thinking = spec.partition("@")
+    """spec: router mode 'hybrid' | 'groq' | 'gemini', or a Gemini model list (optionally @thinking)."""
+    if spec in ("hybrid", "groq", "gemini"):
+        os.environ["ROUTER"] = spec
+        spec_model = os.getenv("GEMINI_MODEL", compiler.DEFAULT_MODELS)
+    else:
+        os.environ["ROUTER"] = "gemini"
+        spec_model = spec
+    model, _, thinking = spec_model.partition("@")
     os.environ["GEMINI_MODEL"] = model
     if thinking:
         os.environ["GEMINI_THINKING"] = thinking

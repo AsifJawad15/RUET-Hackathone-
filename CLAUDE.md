@@ -6,8 +6,8 @@ The problem PDFs are NOT in this repo. Ask a teammate for `Night_Watch_Problem_S
 ## Task in one paragraph
 An HTTP API with `GET /health` → `{"status":"ok"}` and `POST /decide` (one banking event in, one JSON decision out). An automated grader streams many "nights" (one `session_id` each, several concurrently) with out-of-order, duplicated, lost and late events. Each response is graded field by field: status, decision, reason_codes, matched_rules, actions, balance_after, and every value in facts. Fraud rules arrive as **plain English** and are compiled with an LLM (Gemini) into a JSON condition language over a fixed keyword table. Each request has an 8 s timeout. After 10 PM the service must stay up and unchanged for 48 h.
 
-## Status (as of ~7:25 PM)
-DONE and tested (`cd backend; .venv\Scripts\python -m pytest -q` → 17 passed):
+## Status (as of ~7:55 PM; live URL https://ruet-hackathone-production.up.railway.app)
+DONE and tested (`cd backend; .venv\Scripts\python -m pytest -q` → 18 passed):
 - `app/main.py`: FastAPI. Parses the raw body itself (no FastAPI 422s).
 - `app/nightwatch/validate.py`: all 400 codes (MALFORMED_JSON, MISSING_FIELD, INVALID_FIELD, UNKNOWN_TYPE, UNKNOWN_SESSION, UNKNOWN_ACCOUNT).
 - `app/nightwatch/session.py`: per-night state plus the Sequencer:
@@ -32,6 +32,8 @@ DONE and tested (`cd backend; .venv\Scripts\python -m pytest -q` → 17 passed):
   - every "quoted" value must appear verbatim;
   - the `repair()` window fix.
   Failed checks trigger one retry with a correction note.
+- **Hybrid LLM router** (`compiler._compile_one`): `is_hard(text)` routes easy rules to Groq first and races Groq and Gemini on hard ones. Calls are hedged. The first answer that passes ALL checks wins; one that fails a check is only a fallback and the next request gets a correction note. Groq key: `GROQ_API_KEY` (a `gsk_` key under `XAI_API_KEY` also works). Groq's free tier is 8k tokens/min (≈1–2 rules/min with our ~4.4k-token prompt), so it's mostly an emergency backup. `ROUTER=gemini|groq|hybrid` (default hybrid). Benchmark: hybrid scored 15/15 on the corpus.
+- **Security:** pip-audit found no known vulnerabilities; bandit found 2 low-severity notes (intentional). Bodies over 1 MB and deeply nested JSON get 400 MALFORMED_JSON.
 - **Gemini calls are hedged:** after 2.5 s without an answer, or on 429/503, the next (model, key) starts in parallel, at most 3 in flight; the first good answer wins. Gemini was badly degraded at ~7:20 PM (6–27 s latencies, many 503s). More keys help.
 - **Single process, in-memory state, `--workers 1`.** No DB, no replicas, no serverless (Vercel won't work: state would split across instances). No rate limiting (the grader bursts).
 - **The spec is silent on combining several matched rules.** We use: decision = strictest (DECLINE > HOLD > APPROVE); reason_codes = matched rules' reasons in evaluation order, de-duplicated, NONE dropped when other codes are present; freeze only if final = DECLINE and a matched DECLINE rule has freeze.
@@ -50,7 +52,7 @@ DONE and tested (`cd backend; .venv\Scripts\python -m pytest -q` → 17 passed):
    - re-run `python ../scripts/compile_check.py` from `backend/`;
    - add more phrasings to `backend/tests/compile_corpus.py`, especially outcome-first sentences, "none of", "is missing or null", typed values ("the number 1", "the string \"7000\""), and enum plain words;
    - tune the prompt in `compiler.py` `SYSTEM_PROMPT`.
-5. Record the explanation video (README.md is the script). Before 10:00 PM submit the base URL + repo + video. Make the repo public by 10:05 PM. **No commits or redeploys after 10 PM.**
+5. Record the explanation video (script in VIDEO.md). Before 10:00 PM submit the base URL + repo + video. Make the repo public by 10:05 PM. **No commits or redeploys after 10 PM.**
 
 ## Commands
 ```powershell
