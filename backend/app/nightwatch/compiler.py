@@ -1,9 +1,15 @@
-"""English rule text -> compiled rule (Rule Language §1) using Google Gemini.
+"""English rule text -> compiled rule (Rule Language §1): the AI part of Night Watch.
 
-- One LLM call per ruleset for the texts not yet cached (fewer requests = fewer rate-limit hits).
-- Results are validated against the language schema and cached by the exact text.
-- Identical texts compiling concurrently (several nights share rules) share one in-flight call.
-- The whole compile has a time budget: the event must be answered within 8 s.
+Flow for every uncached rule text (see _compile_one):
+1. Router: is_hard(text) decides. Easy rules go to Groq first (fast); hard rules (grouping, negation, lists,
+   quotes) make Groq and Gemini race. Requests are hedged across (provider, model, key): a backup starts when
+   one is slow (HEDGE_S) or fails (429/503), so one overloaded model never eats the time budget.
+2. Verify: every answer is schema-validated (check_rule), repaired (repair: feature windows + outcome words read
+   from the text) and checked (sanity: numbers, quoted values, windows). The first answer passing ALL checks
+   wins; a failing one is only a fallback and the next request carries a correction note.
+3. Cache: verified translations are cached by exact text and shared by all nights; identical texts compiling at
+   the same time share one in-flight call. Unverified fallbacks are never cached.
+Compilation runs in the background (start_compile), so SESSION_START / RULES_UPDATE are ACKed immediately.
 """
 import asyncio
 import hashlib

@@ -4,10 +4,10 @@ import os
 import sys
 import time
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "backend"))
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "backend"))
 from dotenv import load_dotenv  # noqa: E402
 
-load_dotenv(os.path.join(os.path.dirname(__file__), "..", "backend", ".env"))
+load_dotenv(os.path.join(os.path.dirname(__file__), "..", "..", "backend", ".env"))
 os.environ["COMPILE_BUDGET_S"] = "25"
 from app.nightwatch import compiler  # noqa: E402
 from tests.compile_corpus import CORPUS  # noqa: E402
